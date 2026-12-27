@@ -1,0 +1,16 @@
+{
+  "display_name": "Quota Auto-Resume Watcher",
+  "description": "Zero-token background watcher that monitors quota recovery via `agy usage --json` (with fallback timer) and automatically resumes all quota-interrupted Antigravity conversations using `agentapi send-message`.",
+  "command": "python3",
+  "args": [
+    "watcher.py"
+  ],
+  "restart_policy": "always",
+  "env": {
+    "PYTHONUNBUFFERED": "1",
+    "ANTIGRAVITY_QUOTA_POLL_SECONDS": "120",
+    "ANTIGRAVITY_QUOTA_MIN_GRACE_SECONDS": "90",
+    "ANTIGRAVITY_QUOTA_MIN_REMAINING_PCT": "5",
+    "ANTIGRAVITY_QUOTA_STAGGER_SECONDS": "3"
+  }
+}
