@@ -12,16 +12,26 @@ Zero LLM tokens consumed. Reads the Stop hook JSON payload from stdin:
 
 from __future__ import annotations
 
-import fcntl
+from contextlib import contextmanager
 import json
 import os
 import re
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 
 QUEUE_PATH = Path(
     os.environ.get(
@@ -53,6 +63,44 @@ REL_DURATION_RE = re.compile(
     r"(?:in|after|wait)\s+(?:(\d+)\s*(?:h|hr|hrs|hour|hours))?\s*(?:(\d+)\s*(?:m|min|mins|minute|minutes))?",
     re.IGNORECASE,
 )
+
+
+@contextmanager
+def file_lock(lock_path: Path):
+    """Cross-platform exclusive file lock (macOS/Linux fcntl + Windows msvcrt)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            lock_file.seek(0, os.SEEK_END)
+            if lock_file.tell() == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+            locked = False
+            for _ in range(50):
+                try:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                if locked:
+                    try:
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+        else:
+            yield
 
 
 def is_quota_error(termination_reason: str, error_text: str) -> bool:
@@ -98,36 +146,32 @@ def update_queue(
 ) -> None:
     queue_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = queue_path.with_suffix(".lock")
-    with open(lock_path, "a+", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            data: dict[str, Any] = {"version": 1, "items": {}}
-            if queue_path.exists():
-                try:
-                    loaded = json.loads(queue_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict) and isinstance(loaded.get("items"), dict):
-                        data = loaded
-                except (OSError, json.JSONDecodeError):
-                    pass
-
-            if enqueue_entry is not None:
-                data["items"][conversation_id] = enqueue_entry
-            else:
-                data["items"].pop(conversation_id, None)
-
-            tmp_fd, tmp_name = tempfile.mkstemp(
-                dir=str(queue_path.parent), prefix=".queue.", suffix=".tmp"
-            )
+    with file_lock(lock_path):
+        data: dict[str, Any] = {"version": 1, "items": {}}
+        if queue_path.exists():
             try:
-                with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_f:
-                    json.dump(data, tmp_f, ensure_ascii=False, indent=2)
-                os.replace(tmp_name, queue_path)
-            except Exception:
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
-                raise
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                loaded = json.loads(queue_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("items"), dict):
+                    data = loaded
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        if enqueue_entry is not None:
+            data["items"][conversation_id] = enqueue_entry
+        else:
+            data["items"].pop(conversation_id, None)
+
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=str(queue_path.parent), prefix=".queue.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as tmp_f:
+                json.dump(data, tmp_f, ensure_ascii=False, indent=2)
+            os.replace(tmp_name, queue_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
 
 def main() -> int:
